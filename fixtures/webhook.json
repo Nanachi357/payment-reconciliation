@@ -1,0 +1,1 @@
+{"event_id":"evt-100","type":"payment.settled","provider_ref":"cap-100","payment_id":"p-100","amount_minor":1250,"currency":"EUR"}

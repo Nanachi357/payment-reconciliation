@@ -1,0 +1,879 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Payment reconciliation demo",
+    "version": "0.2.0",
+    "description": "Synthetic EUR payments, signed webhooks and paginated reconciliation. Full P2: 1250 -> 2500 -> 2500."
+  },
+  "servers": [
+    {
+      "url": "http://localhost:5631"
+    }
+  ],
+  "paths": {
+    "/payments/{payment_id}": {
+      "parameters": [
+        {
+          "name": "payment_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        }
+      ],
+      "put": {
+        "operationId": "registerPayment",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Registration"
+              },
+              "example": {
+                "amount_minor": 1250,
+                "currency": "EUR"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Payment"
+                },
+                "example": {
+                  "payment_id": "p-100",
+                  "amount_minor": 1250,
+                  "currency": "EUR",
+                  "state": "pending",
+                  "credit": null
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Identical registration; current state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Payment"
+                },
+                "example": {
+                  "payment_id": "p-100",
+                  "amount_minor": 1250,
+                  "currency": "EUR",
+                  "state": "settled",
+                  "credit": {
+                    "amount_minor": 1250,
+                    "source": "webhook",
+                    "provider_ref": "cap-100"
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "payment_conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid_structure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "database_unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "getPayment",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Payment"
+                },
+                "example": {
+                  "payment_id": "p-100",
+                  "amount_minor": 1250,
+                  "currency": "EUR",
+                  "state": "settled",
+                  "credit": {
+                    "amount_minor": 1250,
+                    "source": "webhook",
+                    "provider_ref": "cap-100"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "payment_not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "database_unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/webhooks/provider": {
+      "post": {
+        "operationId": "receiveWebhook",
+        "description": "HMAC-SHA256 over exact bytes, verified before JSON parsing. Lowercase hex, constant-time comparison. Fixture key demo-signing-key. Literal fixture signature 9b824e04c70bf168e75bbb728e6816002e11e9826971b1608dc5579d9cd3677a. Semantic duplicates ignore whitespace and field order. Business exceptions return 200. event_conflict diagnostics commit before 409.",
+        "parameters": [
+          {
+            "name": "X-Demo-Signature",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Webhook"
+              },
+              "example": {
+                "event_id": "evt-100",
+                "type": "payment.settled",
+                "provider_ref": "cap-100",
+                "payment_id": "p-100",
+                "amount_minor": 1250,
+                "currency": "EUR"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookResult"
+                },
+                "example": {
+                  "result": "credited"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "invalid_signature",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "event_conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookResult"
+                },
+                "example": {
+                  "result": "event_conflict"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid_structure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "database_unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/exceptions": {
+      "get": {
+        "operationId": "listExceptions",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Exception"
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "database_unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/reconciliation-runs": {
+      "post": {
+        "operationId": "runReconciliation",
+        "x-implemented": true,
+        "description": "Synchronous operator run, always from after=0. First page captures snapshot_max; all subsequent requests reuse it. Validate the entire page before applying it in one transaction using the same credit operation and lock as webhooks. Repeated/regressive cursors, changed snapshots, malformed rows and incomplete terminal pages fail the run. Prior committed pages remain; 503 returns incomplete=true with counters for committed pages. No durable cursor; safe retry starts from zero. On complete runs scanned = credited + already_credited + exceptions. Historical exceptions are deduplicated independently of per-run counters.",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunSummary"
+                },
+                "examples": {
+                  "firstP2Run": {
+                    "value": {
+                      "scanned": 2,
+                      "credited": 1,
+                      "already_credited": 1,
+                      "exceptions": 0
+                    }
+                  },
+                  "secondP2Run": {
+                    "value": {
+                      "scanned": 2,
+                      "credited": 0,
+                      "already_credited": 2,
+                      "exceptions": 0
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Provider unavailable, invalid page or database failure; committed earlier pages retained. Current failed page is not counted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error",
+                    "incomplete",
+                    "summary"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "incomplete": {
+                      "type": "boolean"
+                    },
+                    "summary": {
+                      "$ref": "#/components/schemas/RunSummary"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "provider_unavailable",
+                  "incomplete": true,
+                  "summary": {
+                    "scanned": 2,
+                    "credited": 2,
+                    "already_credited": 0,
+                    "exceptions": 0
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/demo/settlements/{provider_ref}": {
+      "servers": [
+        {
+          "url": "http://localhost:5632"
+        }
+      ],
+      "parameters": [
+        {
+          "name": "provider_ref",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        }
+      ],
+      "put": {
+        "operationId": "storeSettlement",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SettlementInput"
+              },
+              "example": {
+                "payment_id": "p-100",
+                "amount_minor": 1250,
+                "currency": "EUR"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Settlement"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Identical settlement, same seq",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Settlement"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Immutable settlement conflict"
+          },
+          "422": {
+            "description": "Invalid settlement"
+          }
+        }
+      }
+    },
+    "/demo/settlements/{provider_ref}/deliver": {
+      "servers": [
+        {
+          "url": "http://localhost:5632"
+        }
+      ],
+      "parameters": [
+        {
+          "name": "provider_ref",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        }
+      ],
+      "post": {
+        "operationId": "deliverWebhook",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "event_id"
+                ],
+                "properties": {
+                  "event_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  }
+                }
+              },
+              "example": {
+                "event_id": "evt-100"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookResult"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown settlement"
+          },
+          "409": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookResult"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Delivery failed; outcome may be unknown, retry same event ID"
+          }
+        }
+      }
+    },
+    "/provider/settlements": {
+      "servers": [
+        {
+          "url": "http://localhost:5632"
+        }
+      ],
+      "get": {
+        "operationId": "statement",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0,
+              "default": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 2
+            }
+          },
+          {
+            "name": "snapshot_max",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatementPage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid cursor or limit"
+          }
+        },
+        "description": "Immutable settlements in increasing seq. First response captures snapshot_max, subsequent queries reuse it. next_after is the last returned seq or null on the final page. Sequence gaps are allowed; insertion allocates seq under a transaction lock to preserve commit order."
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Registration": {
+        "type": "object",
+        "required": [
+          "amount_minor",
+          "currency"
+        ],
+        "properties": {
+          "amount_minor": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "maximum": 1000000000
+          },
+          "currency": {
+            "type": "string",
+            "enum": [
+              "EUR"
+            ]
+          }
+        }
+      },
+      "Credit": {
+        "type": "object",
+        "required": [
+          "amount_minor",
+          "source",
+          "provider_ref"
+        ],
+        "properties": {
+          "amount_minor": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "maximum": 1000000000
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "webhook",
+              "reconciliation"
+            ]
+          },
+          "provider_ref": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
+        "nullable": true
+      },
+      "Payment": {
+        "type": "object",
+        "required": [
+          "payment_id",
+          "amount_minor",
+          "currency",
+          "state",
+          "credit"
+        ],
+        "properties": {
+          "payment_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "amount_minor": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "maximum": 1000000000
+          },
+          "currency": {
+            "type": "string",
+            "enum": [
+              "EUR"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "settled"
+            ]
+          },
+          "credit": {
+            "$ref": "#/components/schemas/Credit"
+          }
+        }
+      },
+      "Webhook": {
+        "type": "object",
+        "required": [
+          "event_id",
+          "type",
+          "provider_ref",
+          "payment_id",
+          "amount_minor",
+          "currency"
+        ],
+        "properties": {
+          "event_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "payment.settled"
+            ]
+          },
+          "provider_ref": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "payment_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "amount_minor": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "maximum": 1000000000
+          },
+          "currency": {
+            "type": "string",
+            "pattern": "^[A-Z]{3}$"
+          }
+        }
+      },
+      "WebhookResult": {
+        "type": "object",
+        "required": [
+          "result"
+        ],
+        "properties": {
+          "result": {
+            "type": "string",
+            "enum": [
+              "credited",
+              "duplicate",
+              "already_credited",
+              "exception",
+              "event_conflict"
+            ]
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string"
+          }
+        }
+      },
+      "Exception": {
+        "type": "object",
+        "required": [
+          "reason",
+          "provider_ref",
+          "payment_id",
+          "amount_minor",
+          "currency",
+          "event_id"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "provider_ref": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "payment_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "amount_minor": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "maximum": 1000000000
+          },
+          "currency": {
+            "type": "string",
+            "pattern": "^[A-Z]{3}$"
+          },
+          "event_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "nullable": true
+          }
+        }
+      },
+      "SettlementInput": {
+        "type": "object",
+        "required": [
+          "payment_id",
+          "amount_minor",
+          "currency"
+        ],
+        "properties": {
+          "payment_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "amount_minor": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "maximum": 1000000000
+          },
+          "currency": {
+            "type": "string",
+            "pattern": "^[A-Z]{3}$"
+          }
+        }
+      },
+      "Settlement": {
+        "type": "object",
+        "required": [
+          "seq",
+          "provider_ref",
+          "payment_id",
+          "amount_minor",
+          "currency"
+        ],
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
+          },
+          "provider_ref": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "payment_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "amount_minor": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "maximum": 1000000000
+          },
+          "currency": {
+            "type": "string",
+            "pattern": "^[A-Z]{3}$"
+          }
+        }
+      },
+      "StatementPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "snapshot_max",
+          "next_after"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Settlement"
+            }
+          },
+          "snapshot_max": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "next_after": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          }
+        }
+      },
+      "RunSummary": {
+        "type": "object",
+        "required": [
+          "scanned",
+          "credited",
+          "already_credited",
+          "exceptions"
+        ],
+        "properties": {
+          "scanned": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "credited": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "already_credited": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "exceptions": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    }
+  }
+}

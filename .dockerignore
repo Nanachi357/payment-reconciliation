@@ -1,0 +1,11 @@
+.git
+.gradle
+.env
+*.log
+.local
+.idea
+.vscode
+**/build/classes
+**/build/tmp
+**/build/reports
+**/build/test-results

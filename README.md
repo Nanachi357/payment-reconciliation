@@ -88,14 +88,35 @@ therefore has separate unique constraints on `credits.payment_id` and
 `credits.provider_ref`. Both channels call the same `credit` operation, validate all
 business fields and preserve the source of the first successful credit.
 
-For this small demo, a PostgreSQL transaction advisory lock serializes settlement
-writers across instances. Reconciliation acquires the same lock and uses the same
-credit operation as webhooks. Independent payments also wait for this global lock, so the simple
-conflict path limits write throughput. The [concurrency test](app/src/test/kotlin/demo/payments/PaymentFlowTest.kt)
-starts ten webhook deliveries and a reconciliation run together and checks the
-responses and actual database rows. No read is attempted
-inside an aborted unique-violation transaction. Payment reads use a single SQL JOIN
-so state and credit come from the same snapshot.
+PostgreSQL transaction advisory locks protect each event, payment and provider
+reference across application instances. [PaymentLocks](app/src/main/kotlin/demo/payments/PaymentLocks.kt)
+uses separate namespaces and stable SHA-256-derived 60-bit keys. Each transaction
+acquires its entire distinct key set in ascending order before writing, including
+all payment/reference keys of a reconciliation page. Collisions add waiting without
+weakening uniqueness. Independent payments can progress while conflicting operations
+wait; SQL UNIQUE constraints remain the final guards.
+
+The [concurrency tests](app/src/test/kotlin/demo/payments/PaymentFlowTest.kt) verify
+actual PostgreSQL advisory waiting, independent progress, shared identities and
+reversed overlapping pages. The opt-in [comparison with the original global lock](docs/concurrency-benchmark.md)
+reports HTTP throughput, latency and SQL invariants for four workload profiles. It is
+separate from CI and does not impose performance thresholds on correctness tests.
+The provider's separate snapshot-sequence lock is unchanged.
+
+The latest single-session comparison uses four frozen JARs with identical SHA-256
+before and after all 72 measured series. At 16 clients, independent-payment median
+throughput increased from 114.5 to 580.7 requests/s. There are regressions: independent
+traffic at one client fell from 45.8 to 39.6 requests/s, and single-hot-payment traffic
+at 16 clients fell from 233.5 to 195.2 requests/s. Mixed-profile reconciliation at one
+webhook client also increased from 577.2 to 603.2 ms. The full report records ranges,
+p50/p95, separate reconciliation timings and artifact-integrity evidence. These are
+local synthetic results, not a forecast of production capacity.
+
+Deployment requires stopping/draining all settlement writers before changing lock
+protocols. Old global-lock and granular-lock application instances must never share
+the same database concurrently; use the same stop/drain procedure when reverting.
+There is no runtime API switch. No database transaction spans provider HTTP calls.
+Payment state and credit are read using a single SQL snapshot.
 
 ## Reproduce a response lost after commit (P6)
 
@@ -161,9 +182,10 @@ and rollback under database trigger failures. A test-only HTTP proxy forwards
 ordinary statement requests to the real simulator and injects deterministic faults
 for failure tests. Test reports: `app/build/reports/tests/test/index.html`.
 The separate P6 proxy drops a webhook response after commit on the sender → app
-path. Local verification passed all 36 tests; the new P6 also passed three separate
-executions with `--rerun-tasks`. Its before/after database snapshots are included in
-the JUnit XML and HTML output.
+path. Local verification passed all 44 tests, including P6, plus two separate
+executions of the eight targeted concurrency checks with `--rerun-tasks`. Measured
+conditions and results are recorded in the [concurrency experiment](docs/concurrency-benchmark.md).
+P6 before/after database snapshots are included in the JUnit XML and HTML output.
 
 The demo script reads the journal with SQL at all three checkpoints: one credit
 of 1250, two credits of 2500, and the same two credits after replay. It also checks
@@ -189,6 +211,10 @@ The workflow publishes JUnit XML and HTML as the `payment-test-reports` artifact
 For a short IDE walkthrough, follow `PaymentController.webhook` →
 `PaymentService.webhook` / `credit` → the SQL migration → the P6 test and independent
 JDBC snapshots → `ReconciliationService.run` / `PaymentService.reconcilePage`.
+For the concurrency trade-off, continue through `PaymentLocks`,
+`granularLocksAllowIndependentPaymentWhileConflictingWebhookWaits` and
+`overlappingPagesInReverseOrderDoNotDeadlockOrDoubleCredit`, then inspect the
+[measured comparison](docs/concurrency-benchmark.md).
 If no webhook arrives, the operator runs `POST /reconciliation-runs` and checks
 `GET /payments/{id}` for `settled` with source `reconciliation`, or `GET /exceptions`
 for a mismatch. The provider confirmation exists independently of delivery.

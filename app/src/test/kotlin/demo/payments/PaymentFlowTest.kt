@@ -84,6 +84,7 @@ class PaymentFlowTest {
         const val SIGNATURE = "9b824e04c70bf168e75bbb728e6816002e11e9826971b1608dc5579d9cd3677a"
     }
     @LocalServerPort var port = 0
+    @Autowired lateinit var payments: PaymentService
     @Autowired lateinit var jdbc: JdbcTemplate
     @Autowired lateinit var mapper: ObjectMapper
     @Autowired lateinit var webhookDeliveryProbe: WebhookDeliveryProbe
@@ -521,6 +522,150 @@ class PaymentFlowTest {
         assertEquals(2L, count("credits")); assertEquals(2500L, total())
         statementOverride = null
         assertSummary(call("POST", "/reconciliation-runs"), 3, 1, 2, 0)
+    }
+
+    @Test fun granularLocksAllowIndependentPaymentWhileConflictingWebhookWaits() {
+        register("held"); register("independent")
+        val held = Observation("held", "ref-held", 1250, "EUR")
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            DriverManager.getConnection(db.jdbcUrl, db.username, db.password).use { connection ->
+                connection.autoCommit = false
+                try {
+                    PaymentLocks.pageKeys(listOf(held)).forEach { key ->
+                        connection.prepareStatement("SELECT pg_advisory_xact_lock(?)").use {
+                            it.setLong(1, key); it.execute()
+                        }
+                    }
+                    val conflicting = executor.submit<HttpResponse<String>> {
+                        webhook("""{"event_id":"held-event","type":"payment.settled","provider_ref":"ref-held","payment_id":"held","amount_minor":1250,"currency":"EUR"}""")
+                    }
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+                    var waiting = false
+                    while (System.nanoTime() < deadline) {
+                        waiting = jdbc.queryForObject("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted", Long::class.java)!! > 0
+                        if (waiting) break
+                        Thread.yield()
+                    }
+                    assertTrue(waiting, "PostgreSQL must report an actual advisory lock waiter")
+                    val independent = executor.submit<HttpResponse<String>> {
+                        webhook("""{"event_id":"independent-event","type":"payment.settled","provider_ref":"ref-independent","payment_id":"independent","amount_minor":1250,"currency":"EUR"}""")
+                    }
+                    result(independent.get(10, TimeUnit.SECONDS), 200, "credited")
+                    assertFalse(conflicting.isDone, "Conflicting operation must still await held transaction")
+                    assertEquals(1L, count("credits"))
+                    connection.commit()
+                    result(conflicting.get(10, TimeUnit.SECONDS), 200, "credited")
+                } finally { connection.rollback() }
+            }
+            assertEquals(2L, count("credits")); assertEquals(2L, count("webhook_receipts"))
+            assertEquals(2500L, total()); assertEquals(0L, count("exceptions"))
+        } finally { executor.shutdownNow(); assertTrue(executor.awaitTermination(15, TimeUnit.SECONDS)) }
+    }
+
+    @Test fun overlappingPagesInReverseOrderDoNotDeadlockOrDoubleCredit() {
+        register("page-a"); register("page-b")
+        val a = Observation("page-a", "ref-a", 1250, "EUR")
+        val b = Observation("page-b", "ref-b", 1250, "EUR")
+        val barrier = CyclicBarrier(2)
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val futures = listOf(listOf(a,b), listOf(b,a)).map { page -> executor.submit<List<String>> {
+                barrier.await(10, TimeUnit.SECONDS); payments.reconcilePage(page)
+            } }
+            val results = futures.flatMap { it.get(20, TimeUnit.SECONDS) }
+            assertEquals(2, results.count { it == "credited" })
+            assertEquals(2, results.count { it == "already_credited" })
+            assertEquals(2L, count("credits")); assertEquals(2500L, total())
+            assertEquals(0L, count("webhook_receipts")); assertEquals(0L, count("exceptions"))
+            assertEquals(2L, jdbc.queryForObject("SELECT count(*) FROM payments WHERE state='settled'", Long::class.java)!!)
+        } finally { executor.shutdownNow(); assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS)) }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings=["event", "body", "payment", "ref"])
+    fun conflictingIdentitiesAreSerializedAcrossConcurrentWebhooks(identity: String) {
+        register("race-a"); register("race-b")
+        fun event(id: String, payment: String, ref: String, amount: Long=1250) =
+            """{"event_id":"$id","type":"payment.settled","provider_ref":"$ref","payment_id":"$payment","amount_minor":$amount,"currency":"EUR"}"""
+        val first = event("evt-a", "race-a", "ref-a")
+        val second = when(identity) {
+            "event" -> event("evt-a", "race-b", "ref-b")
+            "body" -> event("evt-a", "race-a", "ref-a", 1251)
+            "payment" -> event("evt-b", "race-a", "ref-b")
+            else -> event("evt-b", "race-b", "ref-a")
+        }
+        val barrier = CyclicBarrier(2)
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val replies = listOf(first,second).map { body -> executor.submit<HttpResponse<String>> {
+                barrier.await(10,TimeUnit.SECONDS); webhook(body)
+            } }.map { it.get(20,TimeUnit.SECONDS) }
+            if (identity == "event") {
+                assertSameEventWinner(listOf(first,second), replies, validBoth=true)
+            } else if (identity == "body") {
+                assertSameEventWinner(listOf(first,second), replies, validBoth=false)
+            } else {
+                replies.forEach { assertEquals(200,it.statusCode(),it.body()) }
+                assertEquals(setOf("credited","exception"), replies.map { mapper.readTree(it.body())["result"].asText() }.toSet())
+                assertEquals(2L,count("webhook_receipts")); assertEquals(1L,count("credits"))
+                assertEquals(1250L,total()); assertEquals(1L,count("exceptions"))
+            }
+            assertEquals(count("credits"),jdbc.queryForObject("SELECT count(*) FROM payments WHERE state='settled'",Long::class.java)!!)
+        } finally { executor.shutdownNow(); assertTrue(executor.awaitTermination(10,TimeUnit.SECONDS)) }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans=[false,true])
+    fun bodyConflictChecksBothCommitOrders(invalidFirst: Boolean) {
+        register("race-a"); register("race-b")
+        fun body(amount: Long) = """{"event_id":"evt-a","type":"payment.settled","provider_ref":"ref-a","payment_id":"race-a","amount_minor":$amount,"currency":"EUR"}"""
+        val bodies = if (invalidFirst) listOf(body(1251),body(1250)) else listOf(body(1250),body(1251))
+        assertSameEventWinner(bodies, bodies.map { webhook(it) }, validBoth=false)
+    }
+
+    private fun assertSameEventWinner(bodies: List<String>, replies: List<HttpResponse<String>>, validBoth: Boolean) {
+        assertEquals(listOf(200,409), replies.map { it.statusCode() }.sorted())
+        val winnerIndex = replies.indexOfFirst { it.statusCode()==200 }
+        val winner = mapper.readTree(bodies[winnerIndex])
+        val loser = mapper.readTree(bodies[1-winnerIndex])
+        val credited = if (validBoth) true else winner["amount_minor"].asLong()==1250L
+        result(replies[winnerIndex],200,if (credited) "credited" else "exception")
+        result(replies[1-winnerIndex],409,"event_conflict")
+        val receipt = jdbc.queryForMap("SELECT result,business_body::text AS body FROM webhook_receipts WHERE event_id='evt-a'")
+        assertEquals(1L,count("webhook_receipts"))
+        assertEquals(if (credited) "credited" else "exception",receipt["result"])
+        val observation = mapper.readTree(receipt["body"].toString())["observation"]
+        for (field in listOf("payment_id","provider_ref","amount_minor","currency")) assertEquals(winner[field],observation[field],field)
+        assertEquals("payment.settled",mapper.readTree(receipt["body"].toString())["type"].asText())
+        // In the valid event-ID race zero credits is ALWAYS a failure, regardless of winner.
+        assertEquals(if (credited) 1L else 0L,count("credits"))
+        assertEquals(if (credited) 1250L else 0L,total())
+        if (credited) {
+            val credit=jdbc.queryForMap("SELECT payment_id,provider_ref,amount_minor,source FROM credits")
+            assertEquals(winner["payment_id"].asText(),credit["payment_id"])
+            assertEquals(winner["provider_ref"].asText(),credit["provider_ref"])
+            assertEquals(1250L,credit["amount_minor"]); assertEquals("webhook",credit["source"])
+        }
+        val states=jdbc.queryForList("SELECT payment_id,state,amount_minor,currency FROM payments")
+        assertEquals(2,states.size)
+        states.forEach { row ->
+            val expected=if (credited && row["payment_id"]==winner["payment_id"].asText()) "settled" else "pending"
+            assertEquals(expected,row["state"],row.toString())
+            assertEquals(1250L,row["amount_minor"]);assertEquals("EUR",row["currency"])
+        }
+        val diagnostics=jdbc.queryForList("SELECT reason,event_id,payment_id,provider_ref,amount_minor,currency FROM exceptions")
+        assertEquals(if (credited) 1 else 2,diagnostics.size)
+        val conflict=diagnostics.single { it["reason"]=="event_conflict" }
+        fun assertObservation(row: Map<String,Any?>, observed: com.fasterxml.jackson.databind.JsonNode) {
+            assertEquals("evt-a",row["event_id"])
+            assertEquals(observed["payment_id"].asText(),row["payment_id"])
+            assertEquals(observed["provider_ref"].asText(),row["provider_ref"])
+            assertEquals(observed["amount_minor"].asLong(),row["amount_minor"])
+            assertEquals("EUR",row["currency"])
+        }
+        assertObservation(conflict,loser)
+        if (!credited) assertObservation(diagnostics.single { it["reason"]=="amount_mismatch" },winner)
     }
 
     @Test fun `provider keeps immutable settlements and stable statement snapshot`() {

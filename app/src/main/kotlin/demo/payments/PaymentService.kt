@@ -27,10 +27,7 @@ class PaymentService(private val jdbc: JdbcTemplate, private val mapper: ObjectM
     }
     @Transactional
     fun webhook(event: Event): String {
-        // All settlement writers take this transaction-scoped lock, including reconciliation.
-        // Deliberate serialization for a small demo, across app instances. SQL uniqueness is final.
-        // Do not read after catching a unique violation: PostgreSQL would abort that transaction.
-        jdbc.execute("SELECT pg_advisory_xact_lock(5631001)")
+        PaymentLocks.acquire(jdbc, PaymentLocks.webhookKeys(event))
         val body = mapper.writeValueAsString(mapOf("type" to event.type, "observation" to event.observation))
         val previous = jdbc.queryForList("SELECT business_body = ?::jsonb AS same FROM webhook_receipts WHERE event_id=?", body, event.eventId).firstOrNull()
         if (previous != null) {
@@ -45,7 +42,7 @@ class PaymentService(private val jdbc: JdbcTemplate, private val mapper: ObjectM
     }
     @Transactional
     fun reconcilePage(observations: List<Observation>): List<String> {
-        jdbc.execute("SELECT pg_advisory_xact_lock(5631001)")
+        PaymentLocks.acquire(jdbc, PaymentLocks.pageKeys(observations))
         return observations.map { credit(it, "reconciliation", null) }
     }
     private fun credit(o: Observation, source: String, eventId: String?): String {
